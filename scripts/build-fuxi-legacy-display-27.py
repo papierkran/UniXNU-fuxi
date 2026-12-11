@@ -1208,6 +1208,40 @@ usb_late = USB_OUT / 'QcomDwc3.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_QcomDwc3.cpp',
      USB_OUT / 'QcomDwc3.o', usb_late])
 print(f'USB: {len(usb_bindings)} original bindings, {usb_vt} matches the original {len(usb_slots)} diversities')
+# round 87 host mode: QcomDwc3Xhci is compiled into the same translation unit even on the
+# device-mode fuxi prelink, so its inherited AppleUSBXHCI vtable and metaclass symbols must be
+# bound to the original kernelcache addresses exactly as the XDCI side is. Mirror the same
+# binding path with the reviewed XHCI fixture; the driver never enters host mode on fuxi.
+xhci_vt = '__ZTV12QcomDwc3Xhci'
+xhci_found, xhci_entries = _obj_symbols_and_vtable(usb_raw, xhci_vt, len(xhci_slots))
+xhci_bindings = {n: int(v, 16) + slide for n, v in xhci_abi['bindings'].items()}
+require(all(xhci_entries), f'{xhci_vt}: at least the {len(xhci_slots)} AppleUSBXHCI entries')
+for i, (name, word) in enumerate(xhci_entries):
+    require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == xhci_slots[i][1],
+            f'{xhci_vt} slot {i} ({name}) signed with the original diversity {xhci_slots[i][1]:#x}')
+    if '12AppleUSBXHCI' in name:
+        require(xhci_bindings.setdefault(name, xhci_slots[i][0] + slide) == xhci_slots[i][0] + slide, f'{name}: one original address')
+    elif not name.startswith(('__ZN12QcomDwc3Xhci', '__ZNK12QcomDwc3Xhci')):
+        require(i < xhci_abi.get('base_slots', 168), f'{xhci_vt} slot {i} ({name}) is inherited from IOService')
+xhci_slot_by_diversity = {d: i for i, (_, d) in enumerate(xhci_slots)}
+for name in sorted({n for n, _, k in xhci_found if k == 1 and '12AppleUSBXHCI' in n} - set(xhci_bindings)):
+    slot = xhci_slot_by_diversity.get(_pac_discriminator(name[1:]))
+    require(slot is not None, f'{name}: an original concrete AppleUSBXHCI slot')
+    xhci_bindings[name] = xhci_slots[slot][0] + slide
+
+XHCI_DATA = {'__ZN12AppleUSBXHCI10gMetaClassE', '__ZTV12AppleUSBXHCI'}
+xhci_text, xhci_addresses = '.text\n.p2align 2\n', ''
+for name, va in sorted(xhci_bindings.items()):
+    if name in XHCI_DATA:
+        xhci_addresses += f'.globl {name}\n.set {name}, {va:#x}\n'
+    else:
+        xhci_addresses += f'.globl {name}.original\n.set {name}.original, {va:#x}\n'
+        xhci_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+(USB_OUT / 'xhci-bindings.S').write_text(xhci_text)
+(USB_OUT / 'xhci-addresses.S').write_text(xhci_addresses)
+for stem in ('xhci-bindings', 'xhci-addresses'):
+    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', USB_OUT / (stem + '.S'), '-o', USB_OUT / (stem + '.o')])
+print(f'USB host: {len(xhci_bindings)} original bindings, {xhci_vt} matches the original {len(xhci_slots)} diversities')
 
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
@@ -1215,7 +1249,8 @@ run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'or
      OUT / 'LegacyDisplayProbe.o', OUT / 'LegacyDisplaySupport27.o', OUT / 'ThermalProbe.o', OUT / 'CpuFreqProbe.o',
      OUT / 'GpuPowerProbe.o', gop_late, OUT / 'KeyStoreProbe.o', keyevents_late,
      aes_late, AES_OUT / 'aes-bindings.o', AES_OUT / 'aes-addresses.o', AES_OUT / 'SoftwareAesProbe.o',
-     usb_late, USB_OUT / 'usb-bindings.o', USB_OUT / 'usb-addresses.o', USB_OUT / 'UsbProbe.o'])
+     usb_late, USB_OUT / 'usb-bindings.o', USB_OUT / 'usb-addresses.o', USB_OUT / 'UsbProbe.o',
+     USB_OUT / 'xhci-bindings.o', USB_OUT / 'xhci-addresses.o'])
 
 sources = [
     ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',
