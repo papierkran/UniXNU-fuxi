@@ -1,0 +1,12 @@
+name: runner-diag
+on:
+  workflow_dispatch:
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "UBUNTU_RUNNER_OK $(date -u)"
+  probe-mac:
+    runs-on: macos-26
+    steps:
+      - run: echo "MACOS_RUNNER_OK $(uname -m) $(date -u)"
