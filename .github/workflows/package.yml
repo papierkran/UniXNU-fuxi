@@ -117,6 +117,43 @@ jobs:
             systemos=$(python3 ../UniXNU/unixnu ipsw fetch --os "${{ inputs.os }}" -D . "Cryptex1,SystemTrustCache" | tail -n 1)
             python3 ../UniXNU/scripts/bundle-ipsw-trust.py "$RUNNER_TEMP/apple-trust.bundle" "$static" "$systemos"
           fi
+      - name: fix moving git refs in source locks
+        if: ${{ !inputs.root_image_only }}
+        run: |
+          # Upstream locks source trees by exact commit, but clones them via a
+          # moving branch/tag name. When the branch advances, the fail-closed
+          # identity check rejects the newer HEAD. GitHub accepts fetching an
+          # exact SHA even though `git clone --branch <sha>` does not, so after
+          # clone we check out the locked commit. Source versions stay pinned.
+          python3 - <<'PY'
+          from pathlib import Path
+          anchor = '"--filter=blob:none", "--sparse", source["url"], str(directory)], check=True)'
+          insert = [
+              '        # Pin to the locked SHA even if the branch has moved forward.',
+              '        head = git(directory, "rev-parse", "HEAD")',
+              '        if head != source["commit"]:',
+              '            subprocess.run(["git", "-C", str(directory), "fetch", "--depth", "1", "origin", source["commit"]], check=True)',
+              '            subprocess.run(["git", "-C", str(directory), "checkout", "--detach", source["commit"]], check=True)',
+          ]
+          patched = []
+          for script in Path('UniXNU/out').rglob('fetch-sources.py'):
+              lines = script.read_text().splitlines()
+              if any('Pin to the locked SHA' in line for line in lines):
+                  patched.append(str(script))
+                  continue
+              out, hit = [], False
+              for line in lines:
+                  out.append(line)
+                  if anchor in line and 'clone' not in line:
+                      out.extend(insert)
+                      hit = True
+              if hit:
+                  script.write_text('\n'.join(out) + '\n')
+                  patched.append(str(script))
+          if not patched:
+              raise SystemExit('no fetch-sources.py scripts were patched; refusing to continue')
+          print('patched source-lock fetchers:', *patched, sep='\n  ')
+          PY
       - name: restore rust metal bridge cache
         id: bridge-cache
         if: ${{ !inputs.root_image_only }}
