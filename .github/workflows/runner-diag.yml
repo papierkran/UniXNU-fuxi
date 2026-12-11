@@ -2,11 +2,19 @@ name: runner-diag
 on:
   workflow_dispatch:
 jobs:
-  probe:
-    runs-on: ubuntu-latest
+  mac26-intel:
+    runs-on: macos-26-intel
     steps:
-      - run: echo "UBUNTU_RUNNER_OK $(date -u)"
-  probe-mac:
-    runs-on: macos-26
+      - run: echo "MACOS26_INTEL_OK $(uname -m)"
+  mac15-intel:
+    runs-on: macos-15-intel
     steps:
-      - run: echo "MACOS_RUNNER_OK $(uname -m) $(date -u)"
+      - run: echo "MACOS15_INTEL_OK $(uname -m)"
+  mac15:
+    runs-on: macos-15
+    steps:
+      - run: echo "MACOS15_OK $(uname -m)"
+  mac14:
+    runs-on: macos-14
+    steps:
+      - run: echo "MACOS14_OK $(uname -m)"
