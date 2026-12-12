@@ -1,0 +1,17 @@
+name: tool-probe
+on:
+  workflow_dispatch:
+jobs:
+  probe:
+    runs-on: macos-15-intel
+    steps:
+      - run: |
+          echo "=== brew prefix: $(brew --prefix) ==="
+          echo "=== llvm dirs ==="
+          ls -d /usr/local/opt/llvm* 2>/dev/null
+          echo "=== llvm@18 bin tools ==="
+          ls /usr/local/opt/llvm@18/bin/ 2>/dev/null | grep -E 'clang|llvm-(nm|objcopy|lib|rc|as)|lld' | head -30
+          echo "=== system tools ==="
+          for t in clang cmake ninja bison cargo rustup dtc fdtget aea openssl glslangValidator ipsw mformat mcopy compression_tool; do printf '%-20s ' "$t"; command -v "$t" || echo MISSING; done
+          echo "=== openssl headers ==="
+          ls /usr/local/opt/openssl@3/include/openssl/evp.h 2>/dev/null || echo no-openssl3
