@@ -1,0 +1,101 @@
+name: ubuntu-probe
+
+# Cheap feasibility probe: can the fetch / trust-cache steps run on Ubuntu?
+# The only known macOS-only pieces are AEA decryption (/usr/bin/aea) and the
+# Data-seed image tools (hdiutil). This job reports which ones actually fire.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: UniXNU-fuxi
+          submodules: recursive
+      - uses: actions/checkout@v4
+        with:
+          repository: Mrioosts/UniXNU
+          path: UniXNU
+          submodules: recursive
+      - uses: actions/checkout@v4
+        with:
+          repository: Mrioosts/uefi-fuxi
+          path: uefi-fuxi
+          submodules: recursive
+
+      - name: host info
+        run: |
+          uname -a
+          nproc
+          free -g
+          df -h /
+          python3 --version
+          cat /etc/os-release | head -3
+
+      - name: apt tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            git curl ca-certificates unzip rsync xz-utils \
+            python3 python3-venv python3-dev \
+            device-tree-compiler mtools pkg-config \
+            libssl-dev zlib1g-dev libbsd-dev uuid-dev
+
+      - name: fetch sources (no macOS tools expected)
+        working-directory: UniXNU-fuxi
+        run: |
+          python3 ../UniXNU/unixnu fetch -D . --os ios-27.0.1-24A446-v57ap > "$RUNNER_TEMP/fetch.txt" 2>&1 \
+            || { echo '=== FETCH FAILED ==='; tail -60 "$RUNNER_TEMP/fetch.txt"; exit 1; }
+          tail -25 "$RUNNER_TEMP/fetch.txt"
+          echo '=== macOS-tool mentions during fetch ==='
+          grep -n -i "aea\|hdiutil\|decrypt\|Darwin\|macOS" "$RUNNER_TEMP/fetch.txt" | head -30 || echo '(none)'
+
+      - name: probe trust cache extraction (AEA risk)
+        working-directory: UniXNU-fuxi
+        run: |
+          set +e
+          python3 ../UniXNU/unixnu ipsw fetch --os ios-27.0.1-24A446-v57ap -D . StaticTrustCache \
+            > "$RUNNER_TEMP/trust.txt" 2>&1
+          rc=$?
+          echo "exit=$rc"
+          tail -40 "$RUNNER_TEMP/trust.txt"
+          echo '=== classification ==='
+          if grep -qi "needs macOS\|/usr/bin/aea\|is AEA encrypted" "$RUNNER_TEMP/trust.txt"; then
+            echo 'RESULT: TRUST_CACHE_NEEDS_MACOS'
+          elif [ "$rc" = 0 ]; then
+            echo 'RESULT: TRUST_CACHE_OK_ON_LINUX'
+          else
+            echo 'RESULT: TRUST_CACHE_OTHER_FAILURE'
+          fi
+
+      - name: probe userdata image tooling (pure-python path?)
+        working-directory: UniXNU-fuxi
+        run: |
+          set +e
+          python3 - <<'PY' 2>&1 | tail -30
+          import sys, subprocess
+          from pathlib import Path
+          root = Path('../UniXNU/scripts')
+          sys.path.insert(0, str(root))
+          try:
+              from unixnu import udif
+              print('udif module: OK')
+              import glob
+              dmg = sorted(glob.glob('../UniXNU/out/ipsw/*/*.dmg'))
+              print('decrypted dmg files:', len(dmg))
+              for d in dmg[:5]:
+                  try:
+                      img = udif.Image(Path(d))
+                      print(f'  {Path(d).name}: size={img.size}')
+                  except Exception as e:
+                      print(f'  {Path(d).name}: udif error {e}')
+          except Exception as e:
+              print('udif module error:', e)
+          PY
