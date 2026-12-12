@@ -130,6 +130,7 @@ jobs:
 
       - name: patch upstream clang ptrauth extension
         if: ${{ !inputs.skip_kernel }}
+        working-directory: UniXNU-fuxi
         run: |
           set -euo pipefail
           python3 scripts/patch-linux-ptrauth.py ../UniXNU/scripts/linux/prepare-xnu.py
