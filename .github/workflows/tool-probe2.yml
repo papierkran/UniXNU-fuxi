@@ -1,0 +1,18 @@
+name: tool-probe2
+on:
+  workflow_dispatch:
+jobs:
+  probe:
+    runs-on: macos-15-intel
+    steps:
+      - run: |
+          echo "=== brew --prefix llvm ==="
+          brew --prefix llvm 2>&1 || echo "PREFIX_LLVM_FAILED"
+          echo "=== llvm@22 tools ==="
+          for t in llvm-objcopy llvm-nm llvm-ar llvm-lib llvm-rc llvm-as lld-link clang; do printf '%-14s ' "$t"; ls /usr/local/opt/llvm@22/bin/$t 2>/dev/null || echo MISSING; done
+          echo "=== lld@22 ==="
+          ls /usr/local/opt/llvm@22/bin/ld.lld 2>/dev/null || echo no-lld
+          echo "=== brew info llvm (bottle?) ==="
+          brew info llvm@22 2>/dev/null | head -5
+          echo "=== check cached brew bottle for llvm ==="
+          ls $(brew --cache)/downloads/ 2>/dev/null | grep -i 'llvm' | head
