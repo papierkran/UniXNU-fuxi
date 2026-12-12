@@ -51,6 +51,16 @@ jobs:
         run: |
           uname -a; nproc; df -h / | tail -1; python3 --version
 
+      - name: install host packages
+        # The toolchain cache holds PREFIX only: apt packages (llvm-config for --check, dtc, mtools)
+        # live in the image and are not cached, so every run installs them from the upstream list.
+        run: |
+          set -euo pipefail
+          python3 UniXNU/scripts/linux/setup-toolchain.py --print-packages | tee "$RUNNER_TEMP/packages.sh"
+          sudo bash "$RUNNER_TEMP/packages.sh" > "$RUNNER_TEMP/packages.log" 2>&1 \
+            || { tail -40 "$RUNNER_TEMP/packages.log"; exit 1; }
+          command -v llvm-config && llvm-config --version
+
       - name: restore Linux toolchain cache
         id: tc
         uses: actions/cache/restore@v4
