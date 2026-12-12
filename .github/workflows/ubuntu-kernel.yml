@@ -118,6 +118,13 @@ jobs:
           print('driver retargeted: arm64e-apple-ios27.0')
           PY
 
+      - name: patch upstream clang ptrauth extension
+        if: ${{ !inputs.skip_kernel }}
+        run: |
+          set -euo pipefail
+          python3 scripts/patch-linux-ptrauth.py ../UniXNU/scripts/linux/prepare-xnu.py
+          grep -n "fix_ptrauth_null\|authenticates-null-values" ../UniXNU/scripts/linux/prepare-xnu.py
+
       - name: preflight and patches
         if: ${{ !inputs.skip_kernel }}
         working-directory: UniXNU-fuxi
