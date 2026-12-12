@@ -1,0 +1,318 @@
+name: package-ubuntu
+
+# Full device package on a Linux host: kernel, payload, UEFI firmware, boot.img
+# and the sparse userdata root image.
+#
+# Platform notes (UniXNU docs/guide/requirements.md):
+#   * the kernel/payload/userdata steps officially support Linux through
+#     scripts/linux/setup-toolchain.py;
+#   * AEA disk images are patched below to decrypt with `ipsw fw aea`, which is
+#     cross-platform, instead of macOS /usr/bin/aea;
+#   * the Data seed is restored from the actions cache, so the macOS-only
+#     `--skip-setup`/seed creation path never runs;
+#   * the GPU addon stage needs Apple's codesign and is not built here yet, so
+#     boot.img carries no addon and no owner-trust bundle.
+
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: "OS profile of the images"
+        type: choice
+        options: ["ios-27.0.1-24A446-v57ap"]
+        default: "ios-27.0.1-24A446-v57ap"
+      root_image:
+        description: "Also build the sparse userdata root image"
+        type: boolean
+        default: true
+      rebuild_toolchain:
+        description: "Ignore the toolchain cache and rebuild it"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-ubuntu-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  OS_PROFILE: ${{ inputs.os }}
+  UNIXNU_TOOLCHAIN: ${{ github.workspace }}/.toolchain
+  IPSW_VERSION: "3.1.761"
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: UniXNU-fuxi
+          submodules: recursive
+      - uses: actions/checkout@v4
+        with:
+          repository: Mrioosts/UniXNU
+          path: UniXNU
+          submodules: recursive
+      - uses: actions/checkout@v4
+        with:
+          repository: Mrioosts/uefi-fuxi
+          path: uefi-fuxi
+          submodules: recursive
+
+      - name: host info
+        run: |
+          uname -a; nproc; df -h / | tail -1; python3 --version
+
+      - name: restore Linux toolchain cache
+        id: tc
+        uses: actions/cache/restore@v4
+        with:
+          path: .toolchain
+          key: unixnu-linux-toolchain-v1-${{ hashFiles('UniXNU/scripts/linux/**') }}
+
+      - name: build Linux toolchain
+        if: steps.tc.outputs.cache-hit != 'true' || inputs.rebuild_toolchain
+        run: |
+          set -euo pipefail
+          sudo python3 UniXNU/scripts/linux/setup-toolchain.py "$UNIXNU_TOOLCHAIN" -j "$(nproc)" 2>&1 | tail -60
+
+      - name: install shims
+        run: |
+          set -euo pipefail
+          for t in xcrun plutil codesign; do
+            sudo install -m 0755 "UniXNU/scripts/linux/$t" "/usr/bin/$t"
+          done
+
+      - name: save Linux toolchain cache
+        if: steps.tc.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .toolchain
+          key: ${{ steps.tc.outputs.cache-primary-key }}
+
+      - name: install ipsw (cross-platform AEA decryption)
+        run: |
+          set -euo pipefail
+          url="https://github.com/blacktop/ipsw/releases/download/v${IPSW_VERSION}/ipsw_${IPSW_VERSION}_linux_x86_64.tar.gz"
+          curl -fsSL "$url" -o /tmp/ipsw.tgz
+          mkdir -p "$HOME/.local/bin"
+          tar -xzf /tmp/ipsw.tgz -C "$HOME/.local/bin" ipsw
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/ipsw" version
+
+      - name: AEA decryption on Linux
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('UniXNU/scripts/unixnu/ipsw.py')
+          s = p.read_text()
+          anchor = """    if platform.system() != 'Darwin':
+              raise Error(f'{path.name} is AEA encrypted; decrypting it needs macOS /usr/bin/aea')"""
+          patch = """    if platform.system() != 'Darwin':
+              # Cross-platform AEA decryption: `ipsw fw aea` fetches the key from
+              # Apple's service and writes the plain .dmg next to the archive.
+              ipsw = tool('ipsw', 'ipsw fw aea decrypts AEA disk images (blacktop/tap/ipsw)')
+              log(f'ipsw: decrypting {path.name}')
+              result = subprocess.run([ipsw, 'fw', 'aea', '-o', str(out.parent), str(path)],
+                                      capture_output=True, text=True)
+              if result.returncode or not out.is_file():
+                  raise Error(f'aea decrypt of {path.name} failed: {(result.stderr or result.stdout).strip()[-400:]}')
+              source = json.loads(path.with_suffix(path.suffix + '.json').read_text())
+              record.write_text(json.dumps({'member': source.get('member'),
+                                            'aea_sha256': source.get('sha256'),
+                                            'size': out.stat().st_size,
+                                            'sha256': sha256_file(out)}, indent=2) + '\\n')
+              return out"""
+          if patch.splitlines()[2] in s:
+              print('AEA patch already applied')
+          else:
+              assert s.count(anchor) == 1, 'AEA anchor not found'
+              p.write_text(s.replace(anchor, patch))
+              print('AEA patch applied')
+          PY
+
+      - name: restore persistent data seed cache
+        uses: actions/cache/restore@v4
+        with:
+          path: UniXNU/out/fuxi/${{ inputs.os }}/fuxi/fuxi-root/fuxi-data.dbr
+          key: fuxi-data-seed-${{ inputs.os }}-119gib-v1
+
+      - name: fetch sources
+        working-directory: UniXNU-fuxi
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 ../UniXNU/unixnu fetch -D . --os "$OS_PROFILE" > "$RUNNER_TEMP/fetch.txt" 2>&1 \
+            || { tail -60 "$RUNNER_TEMP/fetch.txt"; exit 1; }
+          tail -15 "$RUNNER_TEMP/fetch.txt"
+
+      - name: fix moving git refs in source locks
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess
+          anchor = '"--filter=blob:none", "--sparse", source["url"], str(directory)], check=True)'
+          insert = [
+              '        # Pin to the locked SHA even if the branch has moved forward.',
+              '        head = git(directory, "rev-parse", "HEAD")',
+              '        if head != source["commit"]:',
+              '            subprocess.run(["git", "-C", str(directory), "fetch", "--depth", "1", "origin", source["commit"]], check=True)',
+              '            subprocess.run(["git", "-C", str(directory), "checkout", "--detach", source["commit"]], check=True)',
+          ]
+          patched = []
+          for script in Path('UniXNU/out').rglob('fetch-sources.py'):
+              lines = script.read_text().splitlines()
+              if any('Pin to the locked SHA' in line for line in lines):
+                  patched.append(str(script))
+                  continue
+              out, hit = [], False
+              for line in lines:
+                  out.append(line)
+                  if anchor in line and 'clone' not in line:
+                      out.extend(insert)
+                      hit = True
+              if hit:
+                  script.write_text('\n'.join(out) + '\n')
+                  patched.append(str(script))
+          if not patched:
+              raise SystemExit('no fetch-sources.py scripts were patched; refusing to continue')
+          print('patched source-lock fetchers:', *patched, sep='\n  ')
+          PY
+
+      - name: retarget the Linux driver to the arm64e iOS 27 profile
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('UniXNU/scripts/unixnu/kernel.py')
+          s = p.read_text()
+          if "'arm64e-apple-ios27.0'" in s:
+              print('driver already retargeted')
+          else:
+              old_triple = "'DARWIN_TRIPLE': 'arm64-apple-ios17.0'"
+              assert s.count(old_triple) == 1, 'triple anchor not found'
+              s = s.replace(old_triple, "'DARWIN_TRIPLE': 'arm64e-apple-ios27.0'")
+              old_flags = "'CROSS_EXTRA_FLAGS': '-mllvm -disable-atexit-based-global-dtor-lowering'"
+              new_flags = ("'CROSS_EXTRA_FLAGS': '-fptrauth-function-pointer-type-discrimination "
+                           "-mllvm -disable-atexit-based-global-dtor-lowering "
+                           "-D__ARM_ARCH_8_2__=1 -D__ARM_ARCH_8_3__=1 -D__ARM_ARCH_8_4__=1 -D__ARM_ARCH_8_5__=1'")
+              assert s.count(old_flags) == 1, 'flags anchor not found'
+              p.write_text(s.replace(old_flags, new_flags))
+              print('driver retargeted: arm64e-apple-ios27.0')
+          PY
+
+      - name: platform seed
+        env:
+          seed: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+        run: |
+          if ! [[ "$seed" =~ ^[0-9a-fA-F]{8,16}$ ]]; then
+            echo 'Set the repository secret UNIXNU_UNIQUE_CHIP_ID: the platform seed of the device in hex.' >&2
+            exit 1
+          fi
+
+      - name: root policies
+        working-directory: UniXNU-fuxi
+        run: |
+          set -euo pipefail
+          extra=()
+          if [ "${{ inputs.root_image }}" = "true" ]; then
+            extra+=(--build-tables --keep-dmg)
+          fi
+          python3 scripts/prepare-fuxi-root-policies.py \
+            --os "$OS_PROFILE" \
+            --raw-dir "$RUNNER_TEMP/fuxi-raw" \
+            --update-profile \
+            "${extra[@]}"
+
+      - name: data seed
+        working-directory: UniXNU-fuxi
+        run: |
+          set -euo pipefail
+          data_dir="../UniXNU/out/fuxi/$OS_PROFILE/fuxi/fuxi-root"
+          mkdir -p "$data_dir"
+          python3 scripts/prepare-fuxi-data-seed.py \
+            --os "$OS_PROFILE" \
+            --output "$data_dir/fuxi-data.dbr" \
+            --report "$data_dir/fuxi-data.json" \
+            --gib 119 \
+            --reuse \
+            --skip-setup \
+            --update-defconfig configs/fuxi_defconfig
+
+      - name: package
+        working-directory: UniXNU-fuxi
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          scripts/package.sh --os "$OS_PROFILE" --no-deps \
+            --uefi ../uefi-fuxi \
+            --edk2 ../uefi-fuxi/Mu_Basecore \
+            --data-ramdisk "../UniXNU/out/fuxi/$OS_PROFILE/fuxi/fuxi-root/fuxi-data.dbr" \
+            2>&1 | tee "$RUNNER_TEMP/package.txt" | tail -60
+
+      - name: root image
+        if: ${{ inputs.root_image }}
+        working-directory: UniXNU-fuxi
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          objects=()
+          for table in ../UniXNU/out/fuxi/*/*/fuxi-root/*.vroot; do
+            objects+=(--object "$(basename "$table")=$table")
+          done
+          [ ${#objects[@]} -gt 0 ] || { echo 'no root tables found'; exit 1; }
+          python3 ../UniXNU/unixnu build userdata -D . --os "$OS_PROFILE" "${objects[@]}"
+          rm -f ../UniXNU/out/ipsw/*/*.dmg ../UniXNU/out/ipsw/*/*.dmg.aea
+          image=$(ls ../UniXNU/out/fuxi/*/*/userdata/userdata-root.img)
+          python3 scripts/make-sparse-root-image.py "$image" "${image%.img}-sparse.img"
+          rm -f "$image"
+
+      - name: images
+        uses: actions/upload-artifact@v4
+        with:
+          name: images-ubuntu-${{ inputs.os }}
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            UniXNU/out/fuxi/*/*/boot/boot.img
+            UniXNU/out/fuxi/*/*/payload/payload.img
+            UniXNU/out/fuxi/*/*/kernel/kernel.macho
+            UniXNU/out/fuxi/*/*/kernel/kernel.json
+            UniXNU/out/fuxi/*/*/kernel/kernel.map.json
+            UniXNU/out/fuxi/*/*/fuxi-root/root-metadata.json
+            UniXNU/out/fuxi/*/*/fuxi-root/root-profile-snippet.toml
+            UniXNU/out/fuxi/*/*/fuxi-root/fuxi-data.dbr
+            UniXNU/out/fuxi/*/*/fuxi-root/fuxi-data.json
+            UniXNU/out/fuxi/*/*/fuxi-root/policies/**
+            UniXNU/out/fuxi/*/*/package.manifest.json
+
+      - name: root image artifact
+        if: ${{ inputs.root_image }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: userdata-ubuntu-${{ inputs.os }}
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            UniXNU/out/fuxi/*/*/userdata/userdata-root-sparse.img
+            UniXNU/out/fuxi/*/*/userdata/userdata-root.json
+
+      - name: failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-ubuntu-${{ inputs.os }}
+          retention-days: 7
+          if-no-files-found: ignore
+          path: |
+            UniXNU/out/**/logs/*.log
+            UniXNU/out/**/build/sheng-source-storage/*.log
+            UniXNU/out/fuxi/*/*/fuxi-root/root-metadata.json
